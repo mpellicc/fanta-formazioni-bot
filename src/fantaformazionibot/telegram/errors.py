@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from telegram import Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden, NetworkError
+from telegram.error import BadRequest, ChatMigrated, Forbidden, NetworkError
 from telegram.ext import ContextTypes
 
 from fantaformazionibot.config import Settings
@@ -104,6 +104,7 @@ _TRANSIENTLY_UNWRITABLE_DESCRIPTIONS = (
     "topic_deleted",
     "message thread not found",
     "have no rights to send a message",
+    "not enough rights to send",
 )
 
 
@@ -144,6 +145,11 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     logger.error("Exception while handling an update:", exc_info=context.error)
 
     if is_unwritable_chat_error(context.error):
+        return
+    # A handler that touched a group after its move to a supergroup (a button on a
+    # message left in the old chat, say). The migration itself is applied by
+    # telegram/migration.py, with the reminder send site as fallback (ADR 0039).
+    if isinstance(context.error, ChatMigrated):
         return
 
     tb = "".join(traceback.format_exception(context.error)) if context.error else "no traceback"
