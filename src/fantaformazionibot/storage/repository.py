@@ -3,8 +3,21 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from fantaformazionibot.models import Matchday, Subscription
+
+type MigrationOutcome = Literal["moved", "merged", "absent"]
+
+# Per-chat state that follows a group into its supergroup. The history tables
+# (subscription_events, bot_events) keep the id the rows were written under.
+_PER_CHAT_TABLES = (
+    "sent_reminders",
+    "lineup_confirmations",
+    "group_participants",
+    "group_rosters",
+    "group_lineup_confirmations",
+)
 
 
 class Repository:
@@ -284,6 +297,38 @@ class Repository:
             if cursor.rowcount > 0 and leaving is not None:
                 self._record_event(chat_id, leaving.chat_type, leaving.origin, event)
         return cursor.rowcount > 0
+
+    def migrate_chat(self, old_chat_id: int, new_chat_id: int) -> MigrationOutcome:
+        """Move a group's rows to the supergroup id Telegram migrated it to (ADR 0039).
+
+        "moved": the subscription now lives under the new id. "merged": the new id
+        already had its own subscription (subscribed again from the supergroup), which
+        wins, so the old row is dropped. "absent": the old id had no subscription.
+        Per-chat state (sent reminders, confirmations, roster) follows in every case,
+        keeping the new id's rows on conflict.
+        """
+        old = self.get_subscription(old_chat_id)
+        new_exists = self.get_subscription(new_chat_id) is not None
+        with self._conn:
+            for table in _PER_CHAT_TABLES:
+                self._conn.execute(
+                    f"UPDATE OR IGNORE {table} SET chat_id = ? WHERE chat_id = ?",
+                    (new_chat_id, old_chat_id),
+                )
+                self._conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (old_chat_id,))
+            if old is None:
+                return "absent"
+            if new_exists:
+                self._conn.execute("DELETE FROM subscriptions WHERE chat_id = ?", (old_chat_id,))
+                self._record_event(old_chat_id, old.chat_type, old.origin, "migrated_out")
+                return "merged"
+            self._conn.execute(
+                "UPDATE subscriptions SET chat_id = ?, chat_type = 'supergroup' WHERE chat_id = ?",
+                (new_chat_id, old_chat_id),
+            )
+            self._record_event(old_chat_id, old.chat_type, old.origin, "migrated_out")
+            self._record_event(new_chat_id, "supergroup", old.origin, "migrated_in")
+            return "moved"
 
     def _record_event(self, chat_id: int, chat_type: str, origin: str, event: str) -> None:
         """Append one lifecycle event. Call inside an open transaction: the row must
