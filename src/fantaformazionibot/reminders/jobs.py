@@ -2,10 +2,12 @@
 
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from telegram import InlineKeyboardMarkup
 from telegram.constants import ChatType, ParseMode
+from telegram.error import ChatMigrated
 from telegram.ext import ContextTypes
 
 from fantaformazionibot.apptypes import BotApp
@@ -13,7 +15,7 @@ from fantaformazionibot.calendar.base import CalendarProvider
 from fantaformazionibot.config import Settings
 from fantaformazionibot.models import Matchday, PlannedReminder, Subscription
 from fantaformazionibot.reminders import planner
-from fantaformazionibot.storage.repository import Repository
+from fantaformazionibot.storage.repository import MigrationOutcome, Repository
 from fantaformazionibot.telegram import keyboards, messages
 from fantaformazionibot.telegram.errors import is_dead_chat_error
 from fantaformazionibot.telegram.events import log_event, record_process_event
@@ -200,6 +202,7 @@ async def send_reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         # Recorded before the raise: an unhandled error still leaves a trace of the
         # delivery that did not happen, which is what a delivery rate needs (ADR 0029).
         dead = is_dead_chat_error(exc)
+        migrated = isinstance(exc, ChatMigrated)
         log_event(
             "reminder_send",
             reminder.chat_id,
@@ -208,8 +211,12 @@ async def send_reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             chat_type=subscription.chat_type if subscription else None,
             round=reminder.round,
             offset_seconds=reminder.offset_seconds,
-            error_kind="dead_chat" if dead else "other",
+            error_kind="dead_chat" if dead else "migrated" if migrated else "other",
         )
+        if isinstance(exc, ChatMigrated):
+            # Unlike a dead chat, a migrated one is still there under a new id.
+            _redeliver_after_migration(context, reminder, exc.new_chat_id)
+            return
         if not dead:
             raise
         await _prune_dead_chat(context, reminder.chat_id, subscription)
@@ -224,6 +231,42 @@ async def send_reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_type=subscription.chat_type if subscription else None,
         round=reminder.round,
         offset_seconds=reminder.offset_seconds,
+    )
+
+
+def apply_chat_migration(
+    application: BotApp, old_chat_id: int, new_chat_id: int
+) -> MigrationOutcome:
+    """Move a group's subscription and state to its supergroup id, then rebuild the
+    schedule: pending jobs still carry the old id (ADR 0039)."""
+    repository: Repository = application.bot_data["repository"]
+    outcome = repository.migrate_chat(old_chat_id, new_chat_id)
+    log_event("chat_migrated", old_chat_id, outcome, repository=repository, new_chat_id=new_chat_id)
+    if outcome != "absent":
+        reschedule_reminders(application)
+    return outcome
+
+
+def _redeliver_after_migration(
+    context: ContextTypes.DEFAULT_TYPE, reminder: PlannedReminder, new_chat_id: int
+) -> None:
+    """Fallback for a migration the bot never saw announced: move the subscription
+    now and send this reminder to the new id right away, since the rebuilt schedule
+    only covers reminders still in the future.
+
+    Only a moved subscription gets the resend: after a merge the supergroup has its
+    own subscription and its own jobs, and a second send could race with them.
+    """
+    if apply_chat_migration(context.application, reminder.chat_id, new_chat_id) != "moved":
+        return
+    job_queue = context.job_queue
+    assert job_queue is not None
+    redelivery = replace(reminder, chat_id=new_chat_id)
+    job_queue.run_once(
+        send_reminder_job,
+        when=0,
+        name=f"{REMINDER_JOB_PREFIX}{new_chat_id}:{reminder.round}:{reminder.offset_seconds}",
+        data=redelivery,
     )
 
 
